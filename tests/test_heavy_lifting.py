@@ -149,3 +149,50 @@ def test_binning_unsorted_lines(co2):
     args = binning_args(shuffled(co2), "lorentz", True)
     np.testing.assert_allclose(hln.heavy_lifting_with_binning(*args),
                                hl.heavy_lifting_with_binning(*args), rtol=RTOL, atol=0)
+
+
+# ------------------------------------------ binning: lines near the ends of the grid
+# A line's contribution at a grid point must not depend on where the grid ends.
+# The reference is a wide grid that holds every line well inside it; the test grid
+# is a slice of it, so some lines fall below its first point (but within the cutoff)
+# and some fall between its last point and nu_max + dnu. dnu = 0.5 and integer
+# end points make the grid exact in binary, so both grids give the same dnu, Nwin
+# and grid-point positions.
+
+WIDE = np.arange(500.0, 850.0, 0.5)
+NARROW = WIDE[200:500]          # 600.0 ... 749.5
+
+
+@pytest.fixture(scope="module")
+def co2_coarse():
+    """Kernel arguments for CO2 lines between 525 and 825 cm-1 (dnu = 0.5)."""
+    model = linepyline.rtm(use_numba=False)
+    captured = {}
+
+    def capture(nu, nu_l, S, gamma, alpha, cutoff, line_shape, remove_plinth, force_lines_to_grid):
+        captured.update(nu_l=nu_l, S=S, gamma=gamma, alpha=alpha, cutoff=cutoff)
+        return np.zeros((S.shape[0], len(nu)))
+
+    model.heavy_lifting = capture
+    model.get_kappa_hitran("CO2", 550, 800, 0.5, p=PRESSURES, T=TEMPERATURES)
+    nu_l = captured["nu_l"]
+    # the cases the test is about must be present
+    assert np.any((nu_l < NARROW[0] - 2*0.5) & (nu_l > NARROW[0] - captured["cutoff"]))
+    assert np.any((nu_l > NARROW[0] - 0.5) & (nu_l < NARROW[0]))
+    assert np.any((nu_l >= NARROW[-1]) & (nu_l < NARROW[-1] + 0.5))
+    return captured
+
+
+def binning_on(nu, lines, line_shape, remove_plinth):
+    return (nu, lines["nu_l"], lines["S"], lines["gamma"], lines["alpha"],
+            500, 10, lines["cutoff"], line_shape, remove_plinth)
+
+
+@pytest.mark.parametrize("kernel", [hln.heavy_lifting_with_binning, hl.heavy_lifting_with_binning],
+                         ids=["numba", "numpy"])
+@pytest.mark.parametrize("remove_plinth", [True, False])
+@pytest.mark.parametrize("line_shape", ["lorentz", "voigt"])
+def test_binning_edge_lines(co2_coarse, kernel, line_shape, remove_plinth):
+    wide = kernel(*binning_on(WIDE, co2_coarse, line_shape, remove_plinth))[:, 200:500]
+    narrow = kernel(*binning_on(NARROW, co2_coarse, line_shape, remove_plinth))
+    np.testing.assert_allclose(narrow, wide, rtol=RTOL, atol=RTOL*np.abs(wide).max())

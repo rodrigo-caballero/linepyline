@@ -250,6 +250,19 @@ def heavy_lifting_v2(nu, nu_l, S, gamma, alpha, cutoff, line_shape, remove_plint
             kappa[:,i1:i2] -= lineshape_lorentz(cutoff, gamma[:,i])
     return kappa        
 
+@nb.njit(fastmath=False)
+def edge_weight(nu, nu_line, i0, dnu):
+    '''
+    Distance from a line at nu_line to gridpoint i0, the gridpoint to its right, as a
+    fraction of the grid spacing; it lies in (0, 1]. For a line beyond either end of the
+    grid, i0 is off the grid and its position is extrapolated.
+    '''
+    if i0 >= 0 and i0 < len(nu):
+        nu_right = nu[i0]
+    else:
+        nu_right = nu[0] + i0*dnu
+    return (nu_right - nu_line)/dnu
+
 @nb.njit(fastmath=False, parallel=True) 
 def heavy_lifting_with_binning(nu, nu_l, S, gamma, alpha, Nbins_gamma, Nbins_alpha,
                                cutoff, line_shape, remove_plinth):
@@ -296,8 +309,8 @@ def heavy_lifting_with_binning(nu, nu_l, S, gamma, alpha, Nbins_gamma, Nbins_alp
     # select grid interval where lineshape will be placed
     i0 = np.empty(Nlines, dtype=np.int64)
     for i in range(Nlines):
-        i0[i] = int((nu_l[i] - nu_min)/dnu) + 1 # gridpoint to the right of line
-                                                # line falls between in [i0-1, i0]
+        i0[i] = int(np.floor((nu_l[i] - nu_min)/dnu)) + 1 # gridpoint to the right of line
+                                                          # line falls between in [i0-1, i0]
     order, start, end = lines_by_window(i0, Nwin, Ngrid)
 
     # sum over lines, splitting the grid into contiguous chunks, one thread per chunk,
@@ -318,12 +331,7 @@ def heavy_lifting_with_binning(nu, nu_l, S, gamma, alpha, Nbins_gamma, Nbins_alp
 
             # distance from line to right-hand gridpoint as fraction of grid spacing
             # gives proportion of lineshape that should come from lineshapes_left
-            if i0[i] < 0:
-                eps = 1
-            if i0[i] > Ngrid:
-                eps = 0
-            else:
-                eps = (nu[i0[i]] - nu_l[i])/dnu
+            eps = edge_weight(nu, nu_l[i], i0[i], dnu)
 
             # catch cases where lineshape window extends beyond ends of grid
             Ninterval = i2 - i1  # no. of lineshape gridpoints on-grid
