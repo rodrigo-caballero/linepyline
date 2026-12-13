@@ -1,0 +1,151 @@
+"""
+Tests for the numba line-summing kernels in linepyline.heavy_lifting_numba.
+
+The kernels sum line shapes over a wavenumber grid in parallel. These tests check
+that the result does not depend on how the work is split between threads:
+repeated calls must be bit-identical, and each kernel must agree with a plain
+serial loop over the lines to within rounding.
+
+Inputs are CO2 lines for 600-750 cm-1 at dnu = 0.01 cm-1, prepared by
+rtm.get_kappa_hitran for three pressures.
+
+Run from the repository root with:  python -m pytest tests
+"""
+import numpy as np
+import pytest
+
+import linepyline
+from linepyline import heavy_lifting as hl
+from linepyline import heavy_lifting_numba as hln
+
+PRESSURES = np.array([1e3, 1e4, 1e5])       # Pa
+TEMPERATURES = np.array([220., 250., 290.])  # K
+RTOL = 1e-10
+
+
+@pytest.fixture(scope="module")
+def co2():
+    """Kernel arguments for CO2, 600-750 cm-1, dnu = 0.01 cm-1, as built by get_kappa_hitran."""
+    model = linepyline.rtm(use_numba=False)
+    captured = {}
+
+    def capture(nu, nu_l, S, gamma, alpha, cutoff, line_shape, remove_plinth, force_lines_to_grid):
+        captured.update(nu=nu, nu_l=nu_l, S=S, gamma=gamma, alpha=alpha, cutoff=cutoff)
+        return np.zeros((S.shape[0], len(nu)))
+
+    model.heavy_lifting = capture
+    model.get_kappa_hitran("CO2", 600, 750, 0.01, p=PRESSURES, T=TEMPERATURES)
+    assert captured["S"].shape[0] == len(PRESSURES)
+    return captured
+
+
+def kernel_args(lines, line_shape, remove_plinth, force_lines_to_grid):
+    return (lines["nu"], lines["nu_l"], lines["S"], lines["gamma"], lines["alpha"],
+            lines["cutoff"], line_shape, remove_plinth, force_lines_to_grid)
+
+
+def binning_args(lines, line_shape, remove_plinth, Nbins_gamma=500, Nbins_alpha=10):
+    return (lines["nu"], lines["nu_l"], lines["S"], lines["gamma"], lines["alpha"],
+            Nbins_gamma, Nbins_alpha, lines["cutoff"], line_shape, remove_plinth)
+
+
+def shuffled(lines, seed=0):
+    """Same lines in a random order."""
+    perm = np.random.default_rng(seed).permutation(len(lines["nu_l"]))
+    out = dict(lines)
+    out["nu_l"] = lines["nu_l"][perm]
+    for name in ("S", "gamma", "alpha"):
+        out[name] = np.ascontiguousarray(lines[name][:, perm])
+    return out
+
+
+def serial_reference(nu, nu_l, S, gamma, alpha, cutoff, line_shape, remove_plinth, force_lines_to_grid):
+    """
+    Serial loop over lines with the window and line placement of
+    heavy_lifting_numba.heavy_lifting: Nwin grid points either side of the line,
+    starting from the grid point to the right of it. (heavy_lifting.heavy_lifting
+    centres the window on the nearest grid point and adds one more point, so it is
+    not a reference to rounding precision.)
+    """
+    nu_min = nu[0]
+    dnu = nu[1] - nu_min
+    Ngrid = len(nu)
+    Nwin = int(cutoff/dnu)
+    Np, Nlines = S.shape
+    kappa = np.zeros((Np, Ngrid))
+    for i in range(Nlines):
+        i0 = int((nu_l[i] - nu_min)/dnu + 1)
+        i1 = max(0, i0 - Nwin)
+        i2 = min(Ngrid, i0 + Nwin)
+        if i1 >= i2:
+            continue
+        nu_center = i0*dnu if force_lines_to_grid else nu_l[i]
+        x = nu[i1:i2] - nu_center
+        for k in range(Np):
+            if line_shape == 'lorentz':
+                lineshape = hl.lineshape_lorentz(x, gamma[k, i])
+            if line_shape == 'pseudovoigt':
+                lineshape = hl.lineshape_pseudovoigt(x, alpha[k, i], gamma[k, i])
+            if line_shape == 'voigt':
+                lineshape = hl.lineshape_voigt(x, alpha[k, i], gamma[k, i])
+            if remove_plinth:
+                lineshape -= hl.lineshape_lorentz(cutoff, gamma[k, i])
+            kappa[k, i1:i2] += S[k, i]*lineshape
+    return kappa
+
+
+# ---------------------------------------------------------------- heavy_lifting
+
+@pytest.mark.parametrize("line_shape", ["lorentz", "voigt"])
+def test_heavy_lifting_repeat_calls_identical(co2, line_shape):
+    args = kernel_args(co2, line_shape, True, False)
+    first = hln.heavy_lifting(*args)
+    for _ in range(3):
+        np.testing.assert_array_equal(hln.heavy_lifting(*args), first)
+
+
+@pytest.mark.parametrize("force_lines_to_grid", [False, True])
+@pytest.mark.parametrize("remove_plinth", [True, False])
+@pytest.mark.parametrize("line_shape", ["lorentz", "voigt", "pseudovoigt"])
+def test_heavy_lifting_matches_serial_loop(co2, line_shape, remove_plinth, force_lines_to_grid):
+    args = kernel_args(co2, line_shape, remove_plinth, force_lines_to_grid)
+    np.testing.assert_allclose(hln.heavy_lifting(*args), serial_reference(*args), rtol=RTOL, atol=0)
+
+
+def test_heavy_lifting_unsorted_lines(co2):
+    args = kernel_args(shuffled(co2), "lorentz", True, False)
+    np.testing.assert_allclose(hln.heavy_lifting(*args), serial_reference(*args), rtol=RTOL, atol=0)
+
+
+@pytest.mark.parametrize("line_shape", ["lorentz", "voigt"])
+def test_heavy_lifting_v1_matches_serial_loop(co2, line_shape):
+    args = kernel_args(co2, line_shape, True, False)
+    first = hln.heavy_lifting_v1(*args)
+    np.testing.assert_array_equal(hln.heavy_lifting_v1(*args), first)
+    np.testing.assert_allclose(first, serial_reference(*args), rtol=RTOL, atol=0)
+
+
+# ---------------------------------------------------- heavy_lifting_with_binning
+# heavy_lifting.heavy_lifting_with_binning is the serial version of the same
+# algorithm (same windows, bins and interpolation), so it is the reference here.
+
+@pytest.mark.parametrize("line_shape", ["lorentz", "voigt"])
+def test_binning_repeat_calls_identical(co2, line_shape):
+    args = binning_args(co2, line_shape, True)
+    first = hln.heavy_lifting_with_binning(*args)
+    for _ in range(3):
+        np.testing.assert_array_equal(hln.heavy_lifting_with_binning(*args), first)
+
+
+@pytest.mark.parametrize("remove_plinth", [True, False])
+@pytest.mark.parametrize("line_shape", ["lorentz", "voigt"])
+def test_binning_matches_numpy(co2, line_shape, remove_plinth):
+    args = binning_args(co2, line_shape, remove_plinth)
+    np.testing.assert_allclose(hln.heavy_lifting_with_binning(*args),
+                               hl.heavy_lifting_with_binning(*args), rtol=RTOL, atol=0)
+
+
+def test_binning_unsorted_lines(co2):
+    args = binning_args(shuffled(co2), "lorentz", True)
+    np.testing.assert_allclose(hln.heavy_lifting_with_binning(*args),
+                               hl.heavy_lifting_with_binning(*args), rtol=RTOL, atol=0)
