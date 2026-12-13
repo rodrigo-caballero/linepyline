@@ -114,6 +114,27 @@ def two_stream_v1(B, Bs, tau, D):
 
 
 
+# Number of contiguous wavenumber chunks the line-summing kernels split the grid into.
+# Each chunk is filled by one thread. The result does not depend on this number.
+NCHUNKS = 64
+
+@nb.njit(fastmath=False)
+def lines_by_window(i0, Nwin, Ngrid):
+    '''
+    Grid window [start, end) of each line, Nwin gridpoints either side of gridpoint i0,
+    clipped to the grid. Returns the line order that sorts the windows, and start and end
+    in that order (both non-decreasing, so np.searchsorted can find the lines whose
+    window overlaps a range of gridpoints). The sort is stable, so lines that are already
+    sorted keep their order.
+    '''
+    order = np.argsort(i0, kind='mergesort')
+    start = np.empty(len(i0), dtype=np.int64)
+    end = np.empty(len(i0), dtype=np.int64)
+    for m in range(len(i0)):
+        start[m] = max(0, i0[order[m]] - Nwin)
+        end[m] = min(Ngrid, i0[order[m]] + Nwin)
+    return order, start, end
+
 @nb.jit(fastmath=False, parallel=True)
 def heavy_lifting(nu, nu_l, S, gamma, alpha, cutoff, line_shape, remove_plinth, force_lines_to_grid):
 
@@ -124,104 +145,70 @@ def heavy_lifting(nu, nu_l, S, gamma, alpha, cutoff, line_shape, remove_plinth, 
     Nwin = int(cutoff/dnu) # half window width in gridpoints
     Np, Nlines = S.shape
 
+    ## # select window (odd no. of points, Nwin gridpoints either side of center)
+    ## i0 = int(np.round( (nu_l[i] - nu_min)/dnu) ) # index of window center = gridpoint closest to line
+    ## i1 = max(0, i0 - Nwin) # start of window
+    ## i2 = min(Ngrid, i0 + Nwin + 1) # end of window
+    # select window (even no. of points, Nwin gridpoints either side of line)
+    i0 = np.empty(Nlines, dtype=np.int64)
+    for i in range(Nlines):
+        i0[i] = int( (nu_l[i] - nu_min)/dnu + 1 ) # index of grid point to the right of line
+    order, start, end = lines_by_window(i0, Nwin, Ngrid)
+
     # array to hold output
     kappa = np.zeros((Np, Ngrid), dtype='float')
 
-    # note: numba prange makes a big difference if used in at least one loop
-    # using it in both loops gives no further acceleration
-    # swapping order of loops makes no difference
-    for i in nb.prange(Nlines):
-        
-        ## # select window (odd no. of points, Nwin gridpoints either side of center)
-        ## i0 = int(np.round( (nu_l[i] - nu_min)/dnu) ) # index of window center = gridpoint closest to line
-        ## i1 = max(0, i0 - Nwin) # start of window
-        ## i2 = min(Ngrid, i0 + Nwin + 1) # end of window
-        # select window (even no. of points, Nwin gridpoints either side of line)
-        i0 = int( (nu_l[i] - nu_min)/dnu + 1 ) # index of grid point to the right of line
-        i1 = max(0, i0 - Nwin) # start of window
-        i2 = min(Ngrid, i0 + Nwin) # end of window
-        nu_win = nu[i1:i2] # wavenumbers in window
+    # Split the grid into contiguous chunks, one thread per chunk. A thread adds every line
+    # whose window overlaps its chunk, on the chunk's own gridpoints only, so no two threads
+    # write to the same element of kappa. (Looping over lines in parallel instead loses
+    # updates where the windows of lines handled by different threads overlap.)
+    Nchunks = min(Ngrid, NCHUNKS)
+    chunk_size = (Ngrid + Nchunks - 1)//Nchunks
+    for c in nb.prange(Nchunks):
+        j1 = c*chunk_size # start of chunk
+        j2 = min(Ngrid, j1 + chunk_size) # end of chunk
+        if j1 >= j2:
+            continue
+        first = np.searchsorted(end, j1, side='right') # first line with window end > j1
+        last = np.searchsorted(start, j2, side='left') # first line with window start >= j2
+        for m in range(first, last):
+            i = order[m]
+            i1 = max(j1, start[m]) # part of the window inside the chunk
+            i2 = min(j2, end[m])
+            nu_win = nu[i1:i2] # wavenumbers in window
 
-        # choose where to place the line
-        if force_lines_to_grid:                
-            nu_center = i0*dnu # line centered at central grid point
-        else:
-            nu_center = nu_l[i] # line at its real center, can be in between grid points
-                                # if lines are thinner than grid resolution dnu, will miss a lot of lines!
+            # choose where to place the line
+            if force_lines_to_grid:
+                nu_center = nu_min + i0[i]*dnu # line centered at central grid point
+            else:
+                nu_center = nu_l[i] # line at its real center, can be in between grid points
+                                    # if lines are thinner than grid resolution dnu, will miss a lot of lines!
 
-        # compute line shape and add to kappa
-        for k in nb.prange(Np):
+            # compute line shape and add to kappa
+            for k in range(Np):
 
-            if line_shape == 'lorentz':
-                lineshape = lineshape_lorentz(nu_win - nu_center, gamma[k,i]) 
-            if line_shape == 'pseudovoigt':
-                lineshape = lineshape_pseudovoigt(nu_win - nu_center, alpha[k,i], gamma[k,i]) 
-            if line_shape == 'voigt':
-                lineshape = lineshape_voigt(nu_win - nu_center, alpha[k,i], gamma[k,i])
+                if line_shape == 'lorentz':
+                    lineshape = lineshape_lorentz(nu_win - nu_center, gamma[k,i])
+                if line_shape == 'pseudovoigt':
+                    lineshape = lineshape_pseudovoigt(nu_win - nu_center, alpha[k,i], gamma[k,i])
+                if line_shape == 'voigt':
+                    lineshape = lineshape_voigt(nu_win - nu_center, alpha[k,i], gamma[k,i])
 
-            if remove_plinth:
-                # plinth is defined from lorentzian shape
-                lineshape -= lineshape_lorentz(cutoff, gamma[k,i])
+                if remove_plinth:
+                    # plinth is defined from lorentzian shape
+                    lineshape -= lineshape_lorentz(cutoff, gamma[k,i])
 
-            # add contribution of line to kappa
-            kappa[k,i1:i2] += S[k,i]*lineshape
+                # add contribution of line to kappa
+                kappa[k,i1:i2] += S[k,i]*lineshape
 
     return kappa
 
-@nb.jit(fastmath=False, parallel=True)
+@nb.jit(fastmath=False)
 def heavy_lifting_v1(nu, nu_l, S, gamma, alpha, cutoff, line_shape, remove_plinth, force_lines_to_grid):
-
-    # grid parameters
-    nu_min = nu[0]
-    dnu = nu[1] - nu_min # assumes evenly-spaced nu grid
-    Ngrid = len(nu)
-    Nwin = int(cutoff/dnu) # half window width in gridpoints
-    Np, Nlines = S.shape
-
-    # define lineshape function
-    if line_shape == 'lorentz':
-        lineshape_func = lambda nu, alpha, gamma: lineshape_lorentz(nu, gamma) 
-    if line_shape == 'pseudovoigt':
-        lineshape_func = lambda nu, alpha, gamma: lineshape_pseudovoigt(nu, alpha, gamma) 
-    if line_shape == 'voigt':
-        lineshape_func = lambda nu, alpha, gamma: lineshape_voigt(nu, alpha, gamma) 
-
-    # array to hold output
-    kappa = np.zeros((Np, Ngrid), dtype='float')
-
-    # note: numba prange makes a big difference if used in at least one loop
-    # using it in both loops gives no further acceleration
-    # swapping order of loops makes no difference
-    for i in nb.prange(Nlines):
-        
-        ## # select window (odd no. of points, Nwin gridpoints either side of center)
-        ## i0 = int(np.round( (nu_l[i] - nu_min)/dnu) ) # index of window center = gridpoint closest to line
-        ## i1 = max(0, i0 - Nwin) # start of window
-        ## i2 = min(Ngrid, i0 + Nwin + 1) # end of window
-        # select window (even no. of points, Nwin gridpoints either side of line)
-        i0 = int( (nu_l[i] - nu_min)/dnu + 1 ) # index of grid point to the right of line
-        i1 = max(0, i0 - Nwin) # start of window
-        i2 = min(Ngrid, i0 + Nwin) # end of window
-        nu_win = nu[i1:i2] # wavenumbers in window
-
-        # choose where to place the line
-        if force_lines_to_grid:                
-            nu_center = i0*dnu # line centered at central grid point
-        else:
-            nu_center = nu_l[i] # line at its real center, can be in between grid points
-                                # if lines are thinner than grid resolution dnu, will miss a lot of lines!
-
-        # compute line shape and add to kappa
-        for k in nb.prange(Np):                                     
-            lineshape = lineshape_func(nu_win - nu_center, alpha[k,i], gamma[k,i]) 
-            if remove_plinth:
-                # plinth is defined from lorentzian shape
-                lineshape -= lineshape_lorentz(cutoff, gamma[k,i])
-
-            # add contribution of line to kappa
-            kappa[k,i1:i2] += S[k,i]*lineshape
-
-    return kappa        
+    # Earlier version of heavy_lifting, which chose the line shape through a lambda.
+    # It computed the same sum with the same parallel loop over lines, and so the same
+    # lost updates; it now calls heavy_lifting.
+    return heavy_lifting(nu, nu_l, S, gamma, alpha, cutoff, line_shape, remove_plinth, force_lines_to_grid)
 
 @nb.njit(fastmath=False, parallel=True) # numba gives ~10x acceleration here!
 def heavy_lifting_v2(nu, nu_l, S, gamma, alpha, cutoff, line_shape, remove_plinth, force_lines_to_grid):
@@ -262,6 +249,19 @@ def heavy_lifting_v2(nu, nu_l, S, gamma, alpha, cutoff, line_shape, remove_plint
             # plinth is defined from lorentzian shape
             kappa[:,i1:i2] -= lineshape_lorentz(cutoff, gamma[:,i])
     return kappa        
+
+@nb.njit(fastmath=False)
+def edge_weight(nu, nu_line, i0, dnu):
+    '''
+    Distance from a line at nu_line to gridpoint i0, the gridpoint to its right, as a
+    fraction of the grid spacing; it lies in (0, 1]. For a line beyond either end of the
+    grid, i0 is off the grid and its position is extrapolated.
+    '''
+    if i0 >= 0 and i0 < len(nu):
+        nu_right = nu[i0]
+    else:
+        nu_right = nu[0] + i0*dnu
+    return (nu_right - nu_line)/dnu
 
 @nb.njit(fastmath=False, parallel=True) 
 def heavy_lifting_with_binning(nu, nu_l, S, gamma, alpha, Nbins_gamma, Nbins_alpha,
@@ -305,44 +305,53 @@ def heavy_lifting_with_binning(nu, nu_l, S, gamma, alpha, Nbins_gamma, Nbins_alp
     
     # array to hold output
     kappa = np.zeros((Np, Ngrid), dtype='float')
-    
-    # sum over lines
-    for i in nb.prange(Nlines):
 
-        # select grid interval where lineshape will be placed
-        i0 = int((nu_l[i] - nu_min)/dnu) + 1 # gridpoint to the right of line
-                                             # line falls between in [i0-1, i0]
-        i1 = max(0, i0 - Nwin) # start 
-        i2 = min(Ngrid, i0 + Nwin) # end
+    # select grid interval where lineshape will be placed
+    i0 = np.empty(Nlines, dtype=np.int64)
+    for i in range(Nlines):
+        i0[i] = int(np.floor((nu_l[i] - nu_min)/dnu)) + 1 # gridpoint to the right of line
+                                                          # line falls between in [i0-1, i0]
+    order, start, end = lines_by_window(i0, Nwin, Ngrid)
 
-        # distance from line to right-hand gridpoint as fraction of grid spacing
-        # gives proportion of lineshape that should come from lineshapes_left
-        if i0 < 0:
-            eps = 1
-        if i0 > Ngrid:
-            eps = 0
-        else:
-            eps = (nu[i0] - nu_l[i])/dnu
+    # sum over lines, splitting the grid into contiguous chunks, one thread per chunk,
+    # so that no two threads write to the same element of kappa (see heavy_lifting)
+    Nchunks = min(Ngrid, NCHUNKS)
+    chunk_size = (Ngrid + Nchunks - 1)//Nchunks
+    for c in nb.prange(Nchunks):
+        j1 = c*chunk_size # start of chunk
+        j2 = min(Ngrid, j1 + chunk_size) # end of chunk
+        if j1 >= j2:
+            continue
+        first = np.searchsorted(end, j1, side='right') # first line with window end > j1
+        last = np.searchsorted(start, j2, side='left') # first line with window start >= j2
+        for m in range(first, last):
+            i = order[m]
+            i1 = start[m] # start
+            i2 = end[m] # end
 
-        for k in nb.prange(Np):
+            # distance from line to right-hand gridpoint as fraction of grid spacing
+            # gives proportion of lineshape that should come from lineshapes_left
+            eps = edge_weight(nu, nu_l[i], i0[i], dnu)
 
-            # pick line shape
-            ig = int((gamma[k,i] - gamma_min)/dgamma) 
-            ia = int((alpha[k,i] - alpha_min)/dalpha) 
-            lineshape = eps*lineshapes_left[ig,ia] + (1-eps)*lineshapes_right[ig,ia]
+            # index in lineshape of gridpoint i1: lineshape starts at gridpoint i0 - Nwin,
+            # which is off the grid if the window extends beyond the start of the grid
+            offset = i1 - (i0[i] - Nwin)
 
-            # catch cases where lineshape window extends beyond ends of grid
-            Ninterval = i2 - i1  # no. of lineshape gridpoints on-grid
-            if Ninterval < len(nu_win):
-                if i1 == 0:
-                    # interval at start of grid, take right-hand end of lineshape
-                    lineshape = lineshape[len(nu_win) - Ninterval:]
-                if i2 == Ngrid:
-                    # interval at end of grid, take left-hand end of lineshape
-                    lineshape = lineshape[:Ninterval]
+            # part of the interval inside the chunk, and the matching part of lineshape
+            a = max(j1, i1)
+            b = min(j2, i2)
+            l1 = offset + a - i1
+            l2 = offset + b - i1
 
-            # add contribution of line to kappa
-            kappa[k, i1:i2] += S[k, i]*lineshape
+            for k in range(Np):
+
+                # pick line shape
+                ig = int((gamma[k,i] - gamma_min)/dgamma)
+                ia = int((alpha[k,i] - alpha_min)/dalpha)
+                lineshape = eps*lineshapes_left[ig,ia,l1:l2] + (1-eps)*lineshapes_right[ig,ia,l1:l2]
+
+                # add contribution of line to kappa
+                kappa[k, a:b] += S[k, i]*lineshape
 
     return kappa
 
