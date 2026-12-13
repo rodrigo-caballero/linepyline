@@ -60,7 +60,7 @@ def heavy_lifting(nu, nu_l, S, gamma, alpha, cutoff, line_shape, remove_plinth, 
 
         # choose where to place the line
         if force_lines_to_grid:                
-            nu_center = i0*dnu # line centered at central grid point
+            nu_center = nu_min + i0*dnu # line centered at central grid point
         else:
             nu_center = nu_l[i] # line at its real center, can be in between grid points
                                 # if lines are thinner than grid resolution dnu, will miss a lot of lines!
@@ -158,15 +158,11 @@ def heavy_lifting_with_binning(nu, nu_l, S, gamma, alpha, Nbins_gamma, Nbins_alp
             ia = int((alpha[k,i] - alpha_min)/dalpha) 
             lineshape = eps*lineshapes_left[ig,ia] + (1-eps)*lineshapes_right[ig,ia]
 
-            # catch cases where lineshape window extends beyond ends of grid
-            Ninterval = i2 - i1  # no. of lineshape gridpoints on-grid
-            if Ninterval < len(nu_win):
-                if i1 == 0:
-                    # interval at start of grid, take right-hand end of lineshape
-                    lineshape = lineshape[len(nu_win) - Ninterval:]
-                if i2 == Ngrid:
-                    # interval at end of grid, take left-hand end of lineshape
-                    lineshape = lineshape[:Ninterval]
+            # keep the part of lineshape that falls on the grid: lineshape starts at
+            # gridpoint i0 - Nwin, which is off the grid if the window extends beyond
+            # the start of the grid
+            offset = i1 - (i0 - Nwin)
+            lineshape = lineshape[offset:offset + i2 - i1]
 
             # add contribution of line to kappa
             kappa[k, i1:i2] += S[k, i]*lineshape

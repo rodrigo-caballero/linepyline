@@ -79,7 +79,7 @@ def serial_reference(nu, nu_l, S, gamma, alpha, cutoff, line_shape, remove_plint
         i2 = min(Ngrid, i0 + Nwin)
         if i1 >= i2:
             continue
-        nu_center = i0*dnu if force_lines_to_grid else nu_l[i]
+        nu_center = nu_min + i0*dnu if force_lines_to_grid else nu_l[i]
         x = nu[i1:i2] - nu_center
         for k in range(Np):
             if line_shape == 'lorentz':
@@ -196,3 +196,39 @@ def test_binning_edge_lines(co2_coarse, kernel, line_shape, remove_plinth):
     wide = kernel(*binning_on(WIDE, co2_coarse, line_shape, remove_plinth))[:, 200:500]
     narrow = kernel(*binning_on(NARROW, co2_coarse, line_shape, remove_plinth))
     np.testing.assert_allclose(narrow, wide, rtol=RTOL, atol=RTOL*np.abs(wide).max())
+
+
+# ------------------------------------------------- hand-placed lines
+# A few Lorentz lines, broad enough (gamma = 0.5 cm-1 unless given) that the binned
+# kernel's interpolation between precomputed shapes is accurate to ~1e-4.
+
+def few_lines(nu_l, gamma=0.5, alpha=1e-3):
+    nu_l = np.asarray(nu_l, dtype=float)
+    shape = (1, len(nu_l))
+    return nu_l, np.ones(shape), np.full(shape, gamma), np.full(shape, alpha)
+
+
+@pytest.mark.parametrize("kernel, nearest_grid_index", [
+    (hln.heavy_lifting, lambda x: int(x + 1)),          # grid point to the right of the line
+    (hl.heavy_lifting, lambda x: int(np.round(x))),     # grid point nearest the line
+])
+def test_force_lines_to_grid_puts_line_on_its_grid_point(kernel, nearest_grid_index):
+    nu = np.linspace(600., 610., 1001)
+    nu_l, S, gamma, alpha = few_lines([603.0041], gamma=0.05)
+    kappa = kernel(nu, nu_l, S, gamma, alpha, 2., 'lorentz', False, True)[0]
+    i0 = nearest_grid_index((nu_l[0] - nu[0])/(nu[1] - nu[0]))
+    assert np.argmax(kappa) == i0
+    np.testing.assert_allclose(kappa[i0], 1/(np.pi*0.05), rtol=1e-9)
+
+
+@pytest.mark.parametrize("remove_plinth", [False, True])
+@pytest.mark.parametrize("kernel", [hln.heavy_lifting_with_binning, hl.heavy_lifting_with_binning],
+                         ids=["numba", "numpy"])
+def test_binning_grid_narrower_than_window(kernel, remove_plinth):
+    # 10 cm-1 grid, 25 cm-1 cutoff: the window is clipped at both ends of the grid
+    nu = np.linspace(600., 610., 1001)
+    nu_l, S, gamma, alpha = few_lines([605.0033, 603.71])
+    cutoff = 25.
+    kappa = kernel(nu, nu_l, S, gamma, alpha, 500, 10, cutoff, 'lorentz', remove_plinth)
+    ref = serial_reference(nu, nu_l, S, gamma, alpha, cutoff, 'lorentz', remove_plinth, False)
+    np.testing.assert_allclose(kappa, ref, rtol=1e-3, atol=1e-3*np.abs(ref).max())
