@@ -82,6 +82,18 @@ def heavy_lifting(nu, nu_l, S, gamma, alpha, cutoff, line_shape, remove_plinth, 
 
     return kappa        
 
+def edge_weight(nu, nu_line, i0, dnu):
+    """
+    Distance from a line at nu_line to gridpoint i0, the gridpoint to its right, as a
+    fraction of the grid spacing; it lies in (0, 1]. For a line beyond either end of the
+    grid, i0 is off the grid and its position is extrapolated.
+    """
+    if 0 <= i0 < len(nu):
+        nu_right = nu[i0]
+    else:
+        nu_right = nu[0] + i0*dnu
+    return (nu_right - nu_line)/dnu
+
 def heavy_lifting_with_binning(nu, nu_l, S, gamma, alpha, Nbins_gamma, Nbins_alpha,
                                cutoff, line_shape, remove_plinth):
     
@@ -128,19 +140,16 @@ def heavy_lifting_with_binning(nu, nu_l, S, gamma, alpha, Nbins_gamma, Nbins_alp
     for i in range(Nlines):
 
         # select grid interval where lineshape will be placed
-        i0 = int((nu_l[i] - nu_min)/dnu) + 1 # gridpoint to the right of line
-                                             # line falls between in [i0-1, i0]
+        i0 = int(np.floor((nu_l[i] - nu_min)/dnu)) + 1 # gridpoint to the right of line
+                                                       # line falls between in [i0-1, i0]
         i1 = max(0, i0 - Nwin) # start 
         i2 = min(Ngrid, i0 + Nwin) # end
+        if i2 <= i1:
+            continue # window lies wholly off the grid
 
         # distance from line to right-hand gridpoint as fraction of grid spacing
         # gives proportion of lineshape that should come from lineshapes_left
-        if i0 < 0:
-            eps = 1
-        if i0 > Ngrid:
-            eps = 0
-        else:
-            eps = (nu[i0] - nu_l[i])/dnu
+        eps = edge_weight(nu, nu_l[i], i0, dnu)
 
         for k in range(Np):
 
